@@ -1,3 +1,24 @@
+function osm_line_attribute(line, start, name)
+    while start <= lastindex(line)
+        key_start = findnext(!isspace, line, start)
+        isnothing(key_start) && break
+        line[key_start] in ('/', '>') && break
+        equals = findnext('=', line, key_start)
+        isnothing(equals) && break
+        quote_start = findnext(!isspace, line, equals + 1)
+        isnothing(quote_start) && break
+        quote_char = line[quote_start]
+        quote_char in ('"', '\'') || break
+        quote_end = findnext(quote_char, line, quote_start + 1)
+        isnothing(quote_end) && break
+        if rstrip(SubString(line, key_start, prevind(line, equals))) == name
+            return SubString(line, quote_start + 1, prevind(line, quote_end))
+        end
+        start = quote_end + 1
+    end
+    throw(ArgumentError("Missing OSM attribute: $name"))
+end
+
 
 
 """
@@ -5,7 +26,7 @@ Internal method for parsing XML line
 """
 function gettag(line)
     ixₐ = findfirst('<', line)
-    ixₐ == nothing && return ""
+    isnothing(ixₐ) && return ""
     ixᵦ = findnext(' ',line, ixₐ+2)
     if isnothing(ixᵦ)
         ixᵦ = findnext('>',line, ixₐ+2)
@@ -13,18 +34,13 @@ function gettag(line)
     type = Symbol(view(line, ixₐ+1:ixᵦ-1 ))
     subtype = :X
     id = 0
-    if type in [:node, :way, :relation]
-        ix = last(findnext("id=",line, ixᵦ))
-        id = Parsers.xparse(Int, line; pos=ix+1, openquotechar='"', closequotechar='"').val
-    elseif type == :nd
-        ix = last(findnext("ref=",line, ixᵦ))
-        id = Parsers.xparse(Int, line; pos=ix+1, openquotechar='"', closequotechar='"').val
-    elseif type == :member
-        ix = last(findnext("type=",line, ixᵦ))
-        poslen = Parsers.xparse(String, line; pos=ix+1, openquotechar='"', closequotechar='"').val
-        subtype = Symbol(Parsers.getstring(line, poslen, UInt8(0)))
-        ix = last(findnext("ref=",line, ixᵦ))
-        id = Parsers.xparse(Int, line; pos=ix+1, openquotechar='"', closequotechar='"').val
+    if type in (:node, :way, :relation)
+        id = Parsers.parse(Int, osm_line_attribute(line, ixᵦ, "id"))
+    elseif type == :nd || type == :member
+        id = Parsers.parse(Int, osm_line_attribute(line, ixᵦ, "ref"))
+        if type == :member
+            subtype = Symbol(osm_line_attribute(line, ixᵦ, "type"))
+        end
     end
     (;type, subtype, id)
 end
@@ -45,7 +61,7 @@ function FloatLon(x::Float64)
     return reinterpret(FloatLon, x)
 end
 FloatLon(x::Integer) = FloatLon(Float64(x))
-Float64(x::FloatLon) = reinterpret(Float64, x)
+Base.Float64(x::FloatLon) = reinterpret(Float64, x)
 Base.show(io::IO, x::FloatLon) = Base.show(io, Float64(x))
 import Base: +,-
 +(a::FloatLon, b::Real) = FloatLon(Float64(a)+b)
@@ -62,7 +78,7 @@ Base.@kwdef struct Bounds
     maxlat::Float64 = .0
     maxlon::FloatLon = .0
     latwh::Float64 = maxlat - minlat
-    lonwh::Float64 = maxlon - minlon
+    lonwh::Float64 = convert(FloatLon, maxlon) - convert(FloatLon, minlon)
 end
 
 """

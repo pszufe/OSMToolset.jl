@@ -4,6 +4,8 @@ import OpenStreetMapX: ENU
 using DataFrames
 using CSV
 using Test
+# Added by Codex: read the generated OSM XML independently of the tiler.
+import EzXML: readxml, root, eachelement, nodename
 
 test_map = joinpath(dirname(pathof(OSMToolset)),"..","test","data","boston.osm")
 test_poi_config = joinpath(dirname(pathof(OSMToolset)),"..","test","data","ScrapePOIconfig.csv")
@@ -17,22 +19,17 @@ poiconf_default = ScrapePOIConfig()
 bounds = getbounds(test_map)
 
 
+# Added by Codex: supply a known ENU reference through the public constructor.
 df = find_poi(test_map,poiconf)
-sindex = AttractivenessSpatIndex(df);
-
-csvfile = tempname()
-CSV.write(csvfile, df)
-sindex2 = AttractivenessSpatIndex(csvfile);
-atexit(() -> rm(csvfile))
-
 lla = OpenStreetMapX.LLA((bounds.minlat+bounds.maxlat)/2, (Float64(bounds.minlon)+Float64(bounds.maxlon))/2)
+sindex = AttractivenessSpatIndex(df, lla)
+
 @testset "AttractivenessSpatIndex" begin
-	@test sindex.refLLA == sindex2.refLLA
     @test nrow(df) > 20
     a1 = attractiveness(sindex, lla)
     a2 = attractiveness(sindex, lla.lat, lla.lon)
-    enu = ENU(lla, sindex.refLLA)
-    a3 = attractiveness(sindex, enu)
+    # Added by Codex: query in the reference frame supplied to the constructor.
+    a3 = attractiveness(sindex, ENU(0., 0.))
     @test  a1 == a2 == a3
     @test all(values(a1) .>= 0)
     @test any(values(a1) .>= 0)
@@ -82,7 +79,8 @@ sindex2 = AttractivenessSpatIndex{NoneMetaPOI}(df2; get_range=a->300, get_group=
 end
 
 
-ixnodes = NodeSpatIndex(df2.nodeid, df2.lat, df2.lon, sindex2.refLLA;node_range=300.)
+# Added by Codex: use the same public geographic reference for the node index and its ENU query.
+ixnodes = NodeSpatIndex(df2.nodeid, df2.lat, df2.lon, lla;node_range=300.)
 
 enu0 = ENU(0., 0.)
 find0 =findnode(ixnodes, enu0)
@@ -98,22 +96,6 @@ find2000=findnode(ixnodes, enu2000)
 end
 
 
-function get_nodeids(f)
-    df = DataFrame(OSMToolset.gettag.(readlines(test_map)))
-    df[(df.type.==:node) .& (df.id .!= 0) , :id]
-end
-nodes1 = sort!(get_nodeids(test_map))
-
-
-tdir = mktempdir()
-outfiles = tile_osm_file(test_map, nrow=2, ncol=3, out_dir=tdir)
-nodes2 = Int[]
-for f in vec(outfiles)
-    append!(nodes2, get_nodeids(joinpath(tdir,f)))
-end
-sort!(unique!(nodes2))
-rm(tdir, force=true, recursive=true)
-
-@testset "TileNodes" begin
-    @test nodes1 == nodes2
-end
+# Added by Codex: run the file and spatial regression tests in the standard suite.
+include("spatial_queries.jl")
+include("tiling.jl")
