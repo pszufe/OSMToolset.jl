@@ -174,8 +174,9 @@ function Base.show(io::IO, sp::ScrapePOIConfig{T}) where T <: AbstractMetaPOI
 end
 
 
+# Added by Codex: document how relations without coordinates are handled.
 """
-    find_poi(filename::AbstractString, scrape_config::ScrapePOIConfig{T <: AbstractMetaPOI}=ScrapePOIConfig(); all_tags::Bool=false)
+    find_poi(filename::AbstractString, scrape_config::ScrapePOIConfig{T <: AbstractMetaPOI}=ScrapePOIConfig(); all_tags::Bool=false, strict::Bool=false)
 
 Generates a `DataFrame` with points of interests and from a given XML `filename`.
 The `scrape_config` parameter defines the configuration of the scraping process.
@@ -185,12 +186,18 @@ The `DataFrame` can be later used with `AttractivenessSpatIndex` to build an att
 
 Setting the `all_tags` parameter to `true` will cause that once the tag is matched, the adjacent tags within the same
 element will be included in the resulting DataFrame.
+
+By default, a way skips references to nodes that have not been read and uses the first
+available node for coordinates. Ways with no available nodes are omitted. With
+`strict=true`, every way-node reference is checked and an unavailable node raises
+`KeyError` with its ID.
+
+Relations without a member that can supply node coordinates are omitted.
 """
-function find_poi(filename::AbstractString, scrape_config::ScrapePOIConfig{T}=ScrapePOIConfig(); all_tags::Bool=false) where T <: AbstractMetaPOI
+function find_poi(filename::AbstractString, scrape_config::ScrapePOIConfig{T}=ScrapePOIConfig(); all_tags::Bool=false, strict::Bool=false) where T <: AbstractMetaPOI
     dkeys = scrape_config.dkeys
     dkeys_has_star = ("*" in dkeys)
     meta = scrape_config.meta
-    EMPTY_NODE = Node(0,0.,0.)
     nodes =  Dict{Int,Node}()
     ways_firstnode = Dict{Int, Node}()
     relations_firstnode = Dict{Int, Node}()
@@ -207,113 +214,128 @@ function find_poi(filename::AbstractString, scrape_config::ScrapePOIConfig{T}=Sc
 					key=String[], value=String[],
 					(NamedTupleTools.fieldnames(T) .=> [Vector{Union{ftype, all_tags ? Missing : ftype}}() for ftype in NamedTupleTools.fieldtypes(T)])...  )
 
-    io = open(filename, "r")
-    sr = EzXML.StreamReader(io)
     i = 0
-    curnode = EMPTY_NODE
+    # Added by Codex: represent unresolved coordinates separately from a real node at the origin.
+    curnode = nothing
     waylookforfirstnd = false
     relationlookforfirstmember = false
-    for dat in sr
-        dat != EzXML.READER_ELEMENT && continue;
-        i += 1
-        nname = nodename(sr)
-        if nname == "node"
-            elemtype = :node
-            if hasnodeattributes(sr)
-                attrs = nodeattributes(sr)
-                elemid = parse(Int, attrs["id"])
-                curnode = Node(elemid, parse(Float64,attrs["lat"]), parse(Float64,attrs["lon"]))
-                nodes[elemid] = curnode
-            else
-                @warn "<node> $nname, $i, no attribs?"
-            end
-            alltags_clear()
-        elseif nname == "way"
-            elemtype = :way
-            curnode = EMPTY_NODE
-            if hasnodeattributes(sr)
-                attrs = nodeattributes(sr)
-                elemid = parse(Int, attrs["id"])
-                waylookforfirstnd = true
-            else
-                @warn "<way> $nname, $i, no attribs?"
-            end
-            alltags_clear()
-        elseif waylookforfirstnd && nname == "nd"
-            if hasnodeattributes(sr)
-                attrs = nodeattributes(sr)
-                curnode = nodes[parse(Int, attrs["ref"])]
-                ways_firstnode[elemid] = curnode
-                waylookforfirstnd = false
-            else
-                @warn "<way>/<nd> $nname, $i, no attribs?"
-            end
-            alltags_clear()
-        elseif nname == "relation"
-            elemtype = :relation
-            curnode = EMPTY_NODE
-            curway = -1
-            if hasnodeattributes(sr)
-                attrs = nodeattributes(sr)
-                elemid = parse(Int, attrs["id"])
-                relationlookforfirstmember = true
-            else
-                @warn "<relation> $nname, $i, no attribs?"
-            end
-            alltags_clear()
-        elseif relationlookforfirstmember && nname == "member"
-            if hasnodeattributes(sr)
-                attrs = nodeattributes(sr)
-                membertype = attrs["type"]
-                memberref = parse(Int, attrs["ref"])
-                if membertype == "node"
-                    !haskey(nodes, memberref) && continue;
-                    curnode = nodes[memberref]
-                elseif membertype == "way"
-                    !haskey(ways_firstnode, memberref) && continue;
-                    curnode = ways_firstnode[memberref]
-                elseif membertype == "relation"
-                    !haskey(relations_firstnode, memberref) && continue;
-                    curnode = relations_firstnode[memberref]
+    # Added by Codex: scope the XML reader to the local file so open closes it on exit.
+    open(EzXML.StreamReader, abspath(filename)) do sr
+        for dat in sr
+            dat != EzXML.READER_ELEMENT && continue;
+            i += 1
+            nname = nodename(sr)
+            if nname == "node"
+                elemtype = :node
+                if hasnodeattributes(sr)
+                    attrs = nodeattributes(sr)
+                    elemid = parse(Int, attrs["id"])
+                    curnode = Node(elemid, parse(Float64,attrs["lat"]), parse(Float64,attrs["lon"]))
+                    nodes[elemid] = curnode
                 else
-                    curnode = EMPTY_NODE
-                    @warn "<relation> , $i, Unsupported member type: $nname"
+                    @warn "<node> $nname, $i, no attribs?"
                 end
-                relations_firstnode[elemid] = curnode
-                relationlookforfirstmember = false
-            else
-                @warn "<relation>/<member> $nname, $i, no attribs?"
-            end
-            alltags_clear()
-        elseif nname == "tag"
-            attrs = nodeattributes(sr)
-            key = string(get(attrs,"k",""))
-            keysearch::Union{String,Nothing} = nothing
-            if key in dkeys
-                keysearch = key
-            elseif dkeys_has_star
-                keysearch = "*"
-            end
-            if !isnothing(keysearch)
-                value = string(get(attrs,"v",""))
-                # get either first key if it was of * type
-                # otherwise try to get attractiveness for the tuple
-                a = get(meta, keysearch, get(meta, (keysearch, value), nothing))
-                if !isnothing(a)
-                    # we are interested only in attractive POIs
-                    push!(df, (;elemtype,elemid,nodeid=curnode.id, lat=curnode.lat, lon=curnode.lon, key, value, ntfromstruct(a)...) )
-                    all_tags_good_tag[] = all_tags
+                alltags_clear()
+            elseif nname == "way"
+                elemtype = :way
+                # Added by Codex: wait for a usable node before emitting way POIs.
+                curnode = nothing
+                if hasnodeattributes(sr)
+                    attrs = nodeattributes(sr)
+                    elemid = parse(Int, attrs["id"])
+                    waylookforfirstnd = true
+                else
+                    @warn "<way> $nname, $i, no attribs?"
+                end
+                alltags_clear()
+            # Added by Codex: check explicitly for missing nodes and keep the first available node for coordinates.
+            elseif elemtype === :way && nname == "nd" && (waylookforfirstnd || strict)
+                if hasnodeattributes(sr)
+                    attrs = nodeattributes(sr)
+                    ref = parse(Int, attrs["ref"])
+                    node = get(nodes, ref, nothing)
+                    if node === nothing
+                        if strict
+                            throw(KeyError(ref))
+                        end
+                    elseif waylookforfirstnd
+                        curnode = node
+                        ways_firstnode[elemid] = curnode
+                        waylookforfirstnd = false
+                    end
+                else
+                    @warn "<way>/<nd> $nname, $i, no attribs?"
+                end
+            elseif nname == "relation"
+                elemtype = :relation
+                # Added by Codex: wait for a member with coordinates before emitting relation POIs.
+                curnode = nothing
+                curway = -1
+                if hasnodeattributes(sr)
+                    attrs = nodeattributes(sr)
+                    elemid = parse(Int, attrs["id"])
+                    relationlookforfirstmember = true
+                else
+                    @warn "<relation> $nname, $i, no attribs?"
+                end
+                alltags_clear()
+            elseif relationlookforfirstmember && nname == "member"
+                if hasnodeattributes(sr)
+                    attrs = nodeattributes(sr)
+                    membertype = attrs["type"]
+                    memberref = parse(Int, attrs["ref"])
+                    if membertype == "node"
+                        !haskey(nodes, memberref) && continue;
+                        curnode = nodes[memberref]
+                    elseif membertype == "way"
+                        !haskey(ways_firstnode, memberref) && continue;
+                        curnode = ways_firstnode[memberref]
+                    elseif membertype == "relation"
+                        !haskey(relations_firstnode, memberref) && continue;
+                        curnode = relations_firstnode[memberref]
+                    else
+                        @warn "<relation> , $i, Unsupported member type: $nname"
+                        # Added by Codex: keep looking for a member with coordinates.
+                        continue
+                    end
+                    relations_firstnode[elemid] = curnode
+                    relationlookforfirstmember = false
+                else
+                    @warn "<relation>/<member> $nname, $i, no attribs?"
+                end
+                alltags_clear()
+            elseif nname == "tag"
+                # Added by Codex: omit tags until a node has supplied coordinates.
+                curnode === nothing && continue
+                attrs = nodeattributes(sr)
+                key = string(get(attrs,"k",""))
+                keysearch::Union{String,Nothing} = nothing
+                if key in dkeys
+                    keysearch = key
+                elseif dkeys_has_star
+                    keysearch = "*"
+                end
+                if !isnothing(keysearch)
+                    value = string(get(attrs,"v",""))
+                    # get either first key if it was of * type
+                    # otherwise try to get attractiveness for the tuple
+                    a = get(meta, keysearch, get(meta, (keysearch, value), nothing))
+                    if !isnothing(a)
+                        # we are interested only in attractive POIs
+                        push!(df, (;elemtype,elemid,nodeid=curnode.id, lat=curnode.lat, lon=curnode.lon, key, value, ntfromstruct(a)...) )
+                        all_tags_good_tag[] = all_tags
+                    elseif all_tags
+                        push!(all_tags_buffer, (key, value))
+                    end
                 elseif all_tags
-                    push!(all_tags_buffer, (key, value))
+                    push!(all_tags_buffer, (key, string(get(attrs,"v",""))))
                 end
-            elseif all_tags
-                push!(all_tags_buffer, (key, string(get(attrs,"v",""))))
-            end
-            if all_tags_good_tag[]
-                for (key, value) in all_tags_buffer
-                    push!(df, (;elemtype,elemid,nodeid=curnode.id, lat=curnode.lat, lon=curnode.lon, key, value, (NamedTupleTools.fieldnames(T) .=>missing)...) )
+                if all_tags_good_tag[]
+                    for (key, value) in all_tags_buffer
+                        push!(df, (;elemtype,elemid,nodeid=curnode.id, lat=curnode.lat, lon=curnode.lon, key, value, (NamedTupleTools.fieldnames(T) .=>missing)...) )
+                    end
+                    empty!(all_tags_buffer)
                 end
-                empty!(all_tags_buffer)
             end
         end
     end

@@ -22,23 +22,34 @@ get_nodeids(f::AbstractString) = get_nodeids(root(readxml(f)))
     end
 end
 
-# Added by Codex: place isolated nodes in asymmetric cells and share a two-node way across a boundary.
-@testset "Tile placement and crossing way references" begin
+# Added by Codex: check tile placement and references for crossing ways and nested relations.
+@testset "Tile placement and crossing way and relation references" begin
     mktempdir() do dir
         map = joinpath(dir, "asymmetric.osm")
+        # Added by Codex: use valid XML with single quotes and a uid before the way id.
         write(map, """
             <?xml version="1.0"?>
             <osm version="0.6">
               <bounds minlat="10" minlon="20" maxlat="14" maxlon="32"/>
               <node id="11" lat="11" lon="29"/>
               <node id="12" lat="13" lon="21"/>
-              <node id="21" lat="11" lon="23"/>
+              <node lat="11" id='21' lon="23"/>
               <node id="22" lat="11" lon="25"/>
-              <way id="31">
-                <nd ref="21"/>
+              <way uid="303" id='31'>
+                <nd ref='21'/>
                 <nd ref="22"/>
                 <tag k="highway" v="residential"/>
               </way>
+              <relation id='41'>
+                <member role="street" ref='31' type='way'/>
+                <member type="node" ref="11" role="house"/>
+                <tag k="type" v="associatedStreet"/>
+              </relation>
+              <relation id="42">
+                <member type='relation' ref='41' role=""/>
+                <member type="node" ref="12" role=""/>
+                <tag k="type" v="site"/>
+              </relation>
             </osm>
             """)
         out_dir = joinpath(dir, "tiles")
@@ -47,6 +58,15 @@ end
         expected_nodes = [
             (21, 22) (21, 22) (11,)
             (12,)    ()       ()
+        ]
+        # Added by Codex: enumerate each relation's local members in source order.
+        nested_member = (42, (("relation", 41, ""),))
+        along_street = ((41, (("way", 31, "street"),)), nested_member)
+        at_house = ((41, (("node", 11, "house"),)), nested_member)
+        at_site = ((42, (("node", 12, ""),)),)
+        expected_relations = [
+            along_street  along_street  at_house
+            at_site       ()            ()
         ]
         for cell in CartesianIndices(expected_nodes)
             @testset "row $(cell[1]), column $(cell[2])" begin
@@ -60,6 +80,15 @@ end
                 else
                     @test isempty(ways)
                 end
+                # Added by Codex: verify relation IDs and every member's type, reference, and role.
+                relations = sort(osm_elements(osm, "relation"); by=relation -> parse(Int, relation["id"]))
+                actual_relations = Tuple(
+                    (parse(Int, relation["id"]),
+                     Tuple((member["type"], parse(Int, member["ref"]), member["role"])
+                           for member in osm_elements(relation, "member")))
+                    for relation in relations
+                )
+                @test actual_relations == expected_relations[cell]
             end
         end
     end
